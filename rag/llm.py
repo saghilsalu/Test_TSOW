@@ -1,6 +1,6 @@
 # llm.py
 
-"""Local chat model (LM Studio or Ollama) + robust helpers for small local models."""
+"""Local chat model (LM Studio or Ollama): client, reply cleaning, token accounting, health check."""
 from __future__ import annotations
 import json
 import re
@@ -11,7 +11,7 @@ from .config import Settings, SETTINGS
 
 _THINK = re.compile(r"<think>.*?</think>", re.S)
 
-# token accounting for the current ask() (one job runs at a time)
+# token accounting for the current field (one job runs at a time)
 _USAGE = {"calls": 0, "prompt": 0, "completion": 0, "reasoning": 0}
 
 
@@ -53,37 +53,6 @@ def text_of(msg) -> str:
         _record(msg)
     content = getattr(msg, "content", msg)
     return _THINK.sub("", content if isinstance(content, str) else str(content)).strip()
-
-
-def _json_of(text: str) -> str:
-    text = _THINK.sub("", text).strip()
-    m = re.search(r"\{.*\}", text, re.S)
-    return m.group(0) if m else text
-
-
-def structured(llm, schema, prompt: str, default, retries: int = 1):
-    """Schema-constrained output with a safe fallback, so one malformed reply from a small
-    model cannot crash the graph.
-      Ollama   : `format` JSON-schema (avoids Ollama's tool-calling path).
-      LM Studio: OpenAI-style response_format=json_schema (grammar-constrained by llama.cpp)."""
-    if llm.__class__.__name__ == "ChatOllama":
-        runner = llm.with_structured_output(schema, method="json_schema")
-        for _ in range(retries + 1):
-            try:
-                out = runner.invoke(prompt)
-                if out is not None:
-                    return out
-            except Exception:
-                continue
-        return default
-    bound = llm.bind(response_format={"type": "json_schema", "json_schema": {
-        "name": schema.__name__, "strict": True, "schema": schema.model_json_schema()}})
-    for _ in range(retries + 1):
-        try:
-            return schema.model_validate_json(_json_of(text_of(bound.invoke(prompt))))
-        except Exception:
-            continue
-    return default
 
 
 def check_llm(cfg: Settings) -> None:

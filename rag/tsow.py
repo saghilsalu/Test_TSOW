@@ -3,8 +3,8 @@
 """TSOW form filling.
 
 template (Docling) -> field labels -> match against TSOW_FIELD_KNOWLEDGE -> description
-  -> per field: search "label: description" in the SAME vector store, with the SAME agent
-     (hybrid retrieval + rerank + sufficiency loop + cited, validated generation)
+  -> per field: search "label: description" in the vector store (hybrid retrieval + rerank),
+     then ONE LLM call writes the value from the evidence
   -> JSON {extracted field name: direct answer}
 """
 from __future__ import annotations
@@ -230,10 +230,9 @@ def _children_of(fields: list[dict]) -> dict[str, list[dict]]:
     return kids
 
 
-def fill_form(agent, fields: list[dict], meeting_id: str | None, user_prompt: str = "",
-              full_pipeline: bool = False, include_sources: bool = False, flatten: bool = False,
-              log=print) -> dict:
-    """Run the agent once per leaf field. Parent sections (e.g. 'Targeted AI Approach') are not
+def fill_form(filler, fields: list[dict], meeting_id: str | None, user_prompt: str = "",
+              include_sources: bool = False, flatten: bool = False, log=print) -> dict:
+    """Search + one LLM call per leaf field. Parent sections (e.g. 'Targeted AI Approach') are not
     searched; they group their child fields (or are dropped when flatten=True)."""
     kids = _children_of(fields)
     parents = set(kids)
@@ -244,17 +243,15 @@ def fill_form(agent, fields: list[dict], meeting_id: str | None, user_prompt: st
     t0 = time.time()
     for n, f in enumerate(leaves, 1):
         kb, label = f["kb"], f["label"]
-        query = f"{label}: {kb['description']}"
         t1 = time.time()
-        res = agent.ask(query, meeting_id, task="field", user_prompt=user_prompt,
-                        guidance=kb.get("matching_guidance", ""), field_label=label,
-                        search_query=None if full_pipeline else query)
+        res = filler.fill(label, kb["description"], meeting_id,
+                          user_prompt=user_prompt, guidance=kb.get("matching_guidance", ""))
         answers[label] = clean_answer(res["answer"])
         if include_sources:
             sources[label] = [{k: v for k, v in c.items() if k != "text"} for c in res["citations"]]
         dt = time.time() - t1
-        timings[label] = {"seconds": round(dt, 1), "stages": res.get("timings", {}), "llm": res.get("llm_usage", {})}
-        log(f"[TSOW] {n}/{len(leaves)} {label}: {dt:.0f}s | stages(s)={res.get('timings', {})} | llm={res.get('llm_usage', {})}")
+        timings[label] = {"seconds": round(dt, 1), "stages": res["timings"], "llm": res["llm_usage"]}
+        log(f"[TSOW] {n}/{len(leaves)} {label}: {dt:.0f}s | stages(s)={res['timings']} | llm={res['llm_usage']}")
     result: dict = {}
     for f in fields:
         label, path = f["label"], f["kb"]["output_path"]

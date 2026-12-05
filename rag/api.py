@@ -14,13 +14,13 @@ from .config import SETTINGS
 from .ingest import ingest_questionnaire, ingest_transcript, slug
 from .store import Corpus
 from .tsow_pdf import fill_template_pdf, render_schema_preview
-from .tsow import TemplateStore, extract_template_labels, fill_form, match_fields, resolve_fields
+from .tsow import TemplateStore, fill_form, resolve_fields
 
-app = FastAPI(title="Transcript + Questionnaire RAG",
+app = FastAPI(title="TSOW filler (transcript + questionnaire RAG)",
               description="Source priority on conflicts: 1) your prompt, 2) questionnaire, 3) transcript. "
                           "Use the SAME meeting_id for a transcript and its questionnaire.")
 
-_corpus = _agent = _retriever = None
+_corpus = _filler = _retriever = None
 
 
 def corpus() -> Corpus:
@@ -30,12 +30,12 @@ def corpus() -> Corpus:
     return _corpus
 
 
-def agent():
-    global _agent
-    if _agent is None:
-        from .graph import TranscriptRAG
-        _agent = TranscriptRAG(SETTINGS, corpus())
-    return _agent
+def filler():
+    global _filler
+    if _filler is None:
+        from .filler import FieldFiller
+        _filler = FieldFiller(SETTINGS, corpus())
+    return _filler
 
 
 def retriever():
@@ -51,11 +51,6 @@ def _save(upload: UploadFile, folder: str) -> Path:
     with p.open("wb") as f:
         shutil.copyfileobj(upload.file, f)
     return p
-
-
-class Ask(BaseModel):
-    question: str
-    meeting_id: str | None = None
 
 
 class Query(BaseModel):
@@ -78,52 +73,6 @@ def ingest_questionnaire_ep(file: UploadFile = File(...), meeting_id: str | None
         return ingest_questionnaire(_save(file, d), SETTINGS, (meeting_id or "").strip() or None, corpus())
 
 
-@app.post("/ask", summary="Ask about already-ingested documents")
-def ask(body: Ask):
-    return agent().ask(body.question, body.meeting_id)
-
-
-RUN_BODY = {"requestBody": {"required": True, "content": {"multipart/form-data": {"schema": {
-    "type": "object", "required": ["prompt"], "properties": {
-        "prompt": {"type": "string", "description": "Your question/instructions (highest-priority source)"},
-        "meeting_id": {"type": "string", "description": "Optional. Same id links transcript + questionnaire"},
-        "transcript": {"type": "string", "format": "binary", "description": "Optional transcript PDF"},
-        "questionnaire": {"type": "string", "format": "binary", "description": "Optional questionnaire PDF"},
-    }}}}}}
-
-
-@app.post("/run", openapi_extra=RUN_BODY,
-          summary="One call: prompt + optional transcript PDF + optional questionnaire PDF")
-async def run(request: Request):
-    form = await request.form()
-    prompt = str(form.get("prompt") or "").strip()
-    if not prompt:
-        raise HTTPException(422, "prompt is required")
-    mid = str(form.get("meeting_id") or "").strip() or None
-    uploads = {k: form.get(k) for k in ("transcript", "questionnaire")}
-    uploads = {k: v for k, v in uploads.items() if v is not None and getattr(v, "filename", "")}
-
-    with tempfile.TemporaryDirectory() as d:
-        saved = {}
-        for k, up in uploads.items():
-            p = Path(d) / Path(up.filename).name
-            p.write_bytes(await up.read())
-            saved[k] = p
-        if saved and not mid:
-            mid = slug(next(iter(saved.values())).stem)       # both files share this id
-
-        def work():
-            ingested = []
-            if "transcript" in saved:
-                ingested.append(ingest_transcript(saved["transcript"], SETTINGS, mid, corpus()))
-            if "questionnaire" in saved:
-                ingested.append(ingest_questionnaire(saved["questionnaire"], SETTINGS, mid, corpus()))
-            return ingested, agent().ask(prompt, mid)
-
-        ingested, result = await run_in_threadpool(work)
-    return {"meeting_id": mid, "ingested": ingested, **result}
-
-
 @app.post("/search", summary="LLM-free retrieval (no answer generation)")
 def search(q: Query):
     return retriever().search(q.query, q.meeting_id, q.top_k, q.hops, q.expand)
@@ -135,7 +84,7 @@ def meetings():
 
 
 # =====================================================================================
-# TSOW form filling:  template (Docling) -> fields -> knowledge descriptions -> vector search -> JSON
+# TSOW form filling:  template (Docling) -> fields -> knowledge descriptions -> vector search -> 1 LLM call/field -> JSON
 # =====================================================================================
 _tsow_store = TemplateStore(SETTINGS)
 _job_lock = threading.Lock()          # one TSOW job at a time (single local LLM)
@@ -182,8 +131,6 @@ TSOW_BODY = {"requestBody": {"required": True, "content": {"multipart/form-data"
                                                        "reuse it to skip re-uploading stored documents"},
         "flatten": {"type": "boolean", "default": False,
                     "description": "true = no nesting: child fields (Use Case, ...) become top-level keys"},
-        "full_pipeline": {"type": "boolean", "default": False,
-                          "description": "true = also run understand/decompose for every field (slower)"},
         "fill_pdf": {"type": "boolean", "default": True,
                      "description": "true = also fill the flat PDF template with the JSON "
                                     "(needs a PDF template, uploaded now or stored earlier); download via GET /tsow/download/{meeting_id}"},
@@ -205,7 +152,7 @@ async def tsow(request: Request):
     for key, stored in (("transcript", have.get("transcript_chunks")), ("questionnaire", have.get("questionnaire_rows"))):
         if key not in uploads and not stored:
             raise HTTPException(422, f"'{key}' is required: upload it, or pass a meeting_id that already has one stored.")
-    flatten, full, sources = _flag(form, "flatten"), _flag(form, "full_pipeline"), _flag(form, "include_sources")
+    flatten, sources = _flag(form, "flatten"), _flag(form, "include_sources")
     want_pdf = _flag(form, "fill_pdf", True)
 
     with tempfile.TemporaryDirectory() as d:
@@ -224,13 +171,13 @@ async def tsow(request: Request):
                 info = resolve_fields(tpl[0] if tpl else None, _tsow_store, tpl[1] if tpl else "")
                 print(f"\n[TSOW] template source: {info['source']} ({info['filename']}), "
                       f"{len(info['fields'])} fields: {[f['label'] for f in info['fields']]}")
-                llm_agent = agent()                      # fail fast if the LLM server is not reachable
+                tsow_filler = filler()                   # fail fast if the LLM server is not reachable
                 ingested = []
                 if "transcript" in saved:
                     ingested.append(ingest_transcript(saved["transcript"][0], SETTINGS, mid, corpus()))
                 if "questionnaire" in saved:
                     ingested.append(ingest_questionnaire(saved["questionnaire"][0], SETTINGS, mid, corpus()))
-                out = fill_form(llm_agent, info["fields"], mid, user_prompt, full, sources, flatten)
+                out = fill_form(tsow_filler, info["fields"], mid, user_prompt, sources, flatten)
                 print("\n========== TSOW JSON ==========")
                 print(json.dumps(out["result"], indent=2, ensure_ascii=False))
                 filled = None

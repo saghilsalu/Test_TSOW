@@ -7,10 +7,8 @@ fastapi
 uvicorn
 python-multipart
 pydantic>=2
-langchain-core>=0.3
 langchain-openai>=0.2      # LM Studio (default)
 langchain-ollama>=0.3.4    # only if RAG_LLM_PROVIDER=ollama
-langgraph>=0.2
 pdfplumber
 reportlab
 pypdf
